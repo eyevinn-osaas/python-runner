@@ -43,6 +43,11 @@ clone_from_git() {
     repo_path=$(echo "$url" | sed -E "s|https?://[^/]+/||" | sed 's|/$||')
   fi
 
+  # Strip one trailing .git: the clone and origin URLs below append ".git"
+  # themselves, so a Clone URL that already ends in .git (as Gitea's
+  # setup-git-repo returns) would otherwise be cloned as <repo>.git.git.
+  repo_path="${repo_path%.git}"
+
   if [ -n "$branch" ]; then
     echo "Cloning repository: $repo_path (branch: $branch) from $git_host_public"
   else
@@ -61,20 +66,48 @@ clone_from_git() {
   # Support GIT_TOKEN with GITHUB_TOKEN as fallback for backward compatibility
   local git_token="${GIT_TOKEN:-$GITHUB_TOKEN}"
 
+  # Credentials travel via a host-scoped HTTP Authorization header
+  # (git -c http.https://<host>/.extraheader=...) instead of being embedded
+  # in the clone URL — the same technique actions/checkout uses, ported from
+  # Eyevinn/web-runner#56. A -c value passed to a single git invocation is
+  # never persisted to .git/config and is not part of the URL string, so it
+  # cannot appear in "fatal: ... for '<url>'"-style output that git itself
+  # echoes to stderr on a failed clone, independent of anything this script
+  # logs — embedding the token in the URL argument was the vulnerability.
+  #
+  # The header key is scoped to the exact host being cloned from
+  # (http.https://<host>/.extraheader) rather than a bare http.extraheader,
+  # so it is not attached to requests to a different host (e.g. a redirect).
+  local -a GIT_AUTH_ARGS=()
   if [ -n "$git_token" ]; then
-    echo "cloning https://***@${git_host_public}/${repo_path}.git"
-    git clone $clone_opts "https://token:${git_token}@${git_host_public}/${repo_path}.git" /usercontent
+    local auth_b64
+    auth_b64=$(printf 'token:%s' "$git_token" | base64 | tr -d '\n')
+    GIT_AUTH_ARGS=(-c "http.https://${git_host_public}/.extraheader=AUTHORIZATION: basic ${auth_b64}")
   elif [ "$git_host" != "$git_host_public" ]; then
-    # SOURCE_URL embeds credentials (e.g. Gitea: https://user:pass@host/...).
-    # Clone with them in place but keep them out of the log line.
-    echo "cloning https://***@${git_host_public}/${repo_path}.git"
-    git clone $clone_opts "https://${git_host}/${repo_path}.git" /usercontent
-  else
-    echo "cloning https://${git_host_public}/${repo_path}.git"
-    git clone $clone_opts "https://${git_host_public}/${repo_path}.git" /usercontent
+    # Gitea: SOURCE_URL pre-embeds user:pass@host — reuse it as the
+    # Basic-Auth pair instead of putting it back into the URL. Split on the
+    # FIRST "@" (matching the git_host_public derivation above) so this
+    # stays consistent with the existing convention in this script.
+    local creds="${git_host%%@*}"
+    local auth_b64
+    auth_b64=$(printf '%s' "$creds" | base64 | tr -d '\n')
+    GIT_AUTH_ARGS=(-c "http.https://${git_host_public}/.extraheader=AUTHORIZATION: basic ${auth_b64}")
   fi
 
-  # Scrub PAT from origin remote — token must not persist to .git/config
+  # Defense in depth: redact any credential-shaped token from git's own
+  # stderr, in case some other/future git diagnostic leaks something we
+  # haven't anticipated. Process substitution (2> >(...)), not a pipe, so
+  # $?/set -e for the wrapped command is unaffected.
+  git_scrub_stderr() {
+    "$@" 2> >(sed -r 's/gh[pso]_[A-Za-z0-9]{20,}/[REDACTED]/g; s/([Bb]asic )[A-Za-z0-9+\/=]{8,}/\1[REDACTED]/g' >&2)
+  }
+
+  echo "cloning https://${git_host_public}/${repo_path}.git"
+  git_scrub_stderr git "${GIT_AUTH_ARGS[@]}" clone $clone_opts "https://${git_host_public}/${repo_path}.git" /usercontent
+
+  # origin is already credential-free since the clone URL was — this
+  # explicit scrub is kept as defense in depth (PR #8) and to normalize any
+  # PVC-cached .git/config from before this fix.
   git -C /usercontent remote set-url origin "https://${git_host_public}/${repo_path}.git"
 }
 
@@ -106,6 +139,17 @@ write_commit_info() {
   printf '{"sha":"%s","shortSha":"%s","message":"%s","author":"%s","date":"%s","recentCommits":%s}\n' \
     "$sha" "$shortSha" "$msg" "$author" "$date" "$recent" \
     > "$repo_dir/.commit-info.json" 2>/dev/null || true
+  # Exclude .commit-info.json from git status so build steps asserting a clean
+  # tree are not broken by a file the platform wrote.
+  if git -C "$repo_dir" rev-parse --git-dir >/dev/null 2>&1; then
+    local excl
+    excl="$(git -C "$repo_dir" rev-parse --git-path info/exclude 2>/dev/null)"
+    # git prints this path relative to the -C directory, not to this script's
+    # cwd (/runner), so make it absolute before touching it.
+    case "$excl" in /*) ;; *) excl="$repo_dir/$excl" ;; esac
+    mkdir -p "$(dirname "$excl")"
+    grep -qxF '.commit-info.json' "$excl" 2>/dev/null || echo '.commit-info.json' >> "$excl"
+  fi
   echo "Commit info: $shortSha - $msg"
 }
 
@@ -166,29 +210,161 @@ if [ -n "${SUB_PATH:-}" ]; then
 fi
 
 # Load environment variables from config service if configured
+# redact_config_log: scrub credentials from text before it is written to the
+# pod log. Literal values of the runner's own tokens are replaced first, then
+# well-known token shapes (GitHub tokens, JWTs, Basic auth).
+redact_config_log() {
+  local s="$1" v
+  for v in "${OSC_ACCESS_TOKEN:-}" "${OSC_REFRESH_TOKEN:-}" "${config_token:-}" "${CONFIG_API_KEY:-}" "${GIT_TOKEN:-}" "${GITHUB_TOKEN:-}"; do
+    if [ -n "$v" ]; then
+      s="${s//"$v"/[REDACTED]}"
+    fi
+  done
+  printf '%s' "$s" | sed -E \
+    -e 's/gh[pso]_[A-Za-z0-9]{20,}/[REDACTED]/g' \
+    -e 's/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*/[REDACTED]/g' \
+    -e 's/([Bb]asic )[A-Za-z0-9+\/=]{8,}/\1[REDACTED]/g'
+}
 if [ -n "${OSC_ACCESS_TOKEN:-}" ] && [ -n "${CONFIG_SVC:-}" ]; then
   # Derive OSC environment from OSC_MCP_URL if OSC_ENV is not set explicitly
   if [[ -z "${OSC_ENV:-}" && -n "${OSC_MCP_URL:-}" ]]; then
     _extracted=$(echo "$OSC_MCP_URL" | sed -n 's|.*\.svc\.\([a-z]*\)\.osaas\.io.*|\1|p')
     OSC_ENV=${_extracted:-prod}
   fi
-  # Token refresh block (matching birme/claude-runner#14)
-  REFRESH_RESULT=$(curl -sf -X POST \
+  # Token refresh block (Stage 2 of Eyevinn/python-runner#39). OSC_ACCESS_TOKEN
+  # is a long-lived runner-refresh token. Exchange it for a 1h PAT. After a
+  # successful exchange the app gets the PAT as OSC_ACCESS_TOKEN and the
+  # original token stays in OSC_REFRESH_TOKEN so the app can renew the PAT
+  # itself. On any failure the app keeps the original OSC_ACCESS_TOKEN. A
+  # parameter-store key named OSC_REFRESH_TOKEN loaded later overrides this.
+  export OSC_REFRESH_TOKEN="${OSC_REFRESH_TOKEN:-$OSC_ACCESS_TOKEN}"
+  config_token="$OSC_ACCESS_TOKEN"
+  refresh_body_file=$(mktemp)
+  refresh_resp_file=$(mktemp)
+  chmod 600 "$refresh_body_file" "$refresh_resp_file"
+  printf '{"token":"%s"}' "$OSC_REFRESH_TOKEN" > "$refresh_body_file"
+  # No -f: the status code is read from -w. jq is not in the image; parse with node.
+  refresh_status=$(curl -s --max-time 10 -X POST \
     "https://token.svc.${OSC_ENV:-prod}.osaas.io/runner-token/refresh" \
-    -H "x-pat-jwt: $OSC_ACCESS_TOKEN" 2>&1) && \
-    OSC_ACCESS_TOKEN=$(echo "$REFRESH_RESULT" | jq -r '.token // empty') || true
+    -H "Content-Type: application/json" \
+    --data "@$refresh_body_file" \
+    -o "$refresh_resp_file" -w '%{http_code}' 2>/dev/null) || refresh_status="000"
+  refresh_parse='try{const j=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));process.stdout.write(typeof j[process.argv[2]]==="string"?j[process.argv[2]]:"")}catch(e){}'
+  fresh_token=""
+  if [ "$refresh_status" = "200" ]; then
+    fresh_token=$(node -e "$refresh_parse" "$refresh_resp_file" token 2>/dev/null) || fresh_token=""
+  fi
+  if [ -n "$fresh_token" ]; then
+    config_token="$fresh_token"
+    export OSC_ACCESS_TOKEN="$fresh_token"
+  else
+    refresh_code=$(node -e "$refresh_parse" "$refresh_resp_file" code 2>/dev/null) || refresh_code=""
+    refresh_code=$(printf '%s' "$refresh_code" | tr -cd 'A-Za-z0-9_-')
+    echo "[CONFIG] WARNING: runner token exchange failed (HTTP ${refresh_status:-000}, code=${refresh_code:-none}); using the original token" >&2
+  fi
+  rm -f "$refresh_body_file" "$refresh_resp_file"
   echo "[CONFIG] Loading environment variables from config service '$CONFIG_SVC'"
-  config_env_output=$(npx -y @osaas/cli@latest web config-to-env ${OSC_ENV:+--env "$OSC_ENV"} "$CONFIG_SVC" 2>&1)
-  config_exit=$?
-  if [ $config_exit -eq 0 ]; then
-    valid_exports=$(echo "$config_env_output" | grep "^export [A-Za-z_][A-Za-z0-9_]*=")
-    if [ -n "$valid_exports" ]; then
+  # Guard against a hung/unresolvable CONFIG_SVC blocking boot forever.
+  # The "&& config_exit=0 || config_exit=$?" form (rather than a plain
+  # `cmd; config_exit=$?`) is required, not stylistic: under `set -e`, a
+  # failing command substitution used as an assignment's RHS is a "simple
+  # command" and is NOT exempt from -e, so a bare non-zero exit here would
+  # kill the whole script immediately, before config_exit is ever read below
+  # — silently skipping the explicit config_exit handling below (so no
+  # [CONFIG] message), for a timeout exit (124) same as any other non-zero
+  # exit from this call.
+  # The same set -e rule applies to the grep below: `x=$(... | grep ...)`
+  # exits the script silently when grep matches nothing, so it is guarded
+  # with an explicit `|| valid_exports=""`.
+  # A failure to load the config is fatal: continuing would start the app
+  # without its environment variables. This runner has no loading server, so
+  # (like the setup.sh timeout below) failure is a non-zero exit.
+  # Up to 3 attempts, 3s apart, each bounded by the 60s timeout (same shape as
+  # web-runner). Retried: a timeout, any other non-zero exit, and exit 0 with
+  # output holding no valid export line. Not retried: stderr that names an
+  # expired/unauthorized/forbidden/not-found condition (a retry cannot fix it).
+  # Only stderr is matched, never stdout: stdout holds decrypted values.
+  # The CLI is installed in the image (pinned by OSAAS_CLI_VERSION in the
+  # Dockerfile) and called by absolute path: no npm registry access at start.
+  config_max_attempts=3
+  config_attempt=0
+  config_failed=1
+  config_empty=0
+  config_exit=0
+  config_err_output=""
+  config_env_output=""
+  valid_exports=""
+  while [ $config_attempt -lt $config_max_attempts ]; do
+    config_attempt=$((config_attempt + 1))
+    config_err_file=$(mktemp)
+    config_env_output=$(OSC_ACCESS_TOKEN="$config_token" timeout 60s /usr/local/bin/osc web config-to-env ${OSC_ENV:+--env "$OSC_ENV"} "$CONFIG_SVC" 2>"$config_err_file") && config_exit=0 || config_exit=$?
+    config_err_output=$(cat "$config_err_file" 2>/dev/null || true)
+    rm -f "$config_err_file"
+    # A CLI that the timeout killed is a timeout whichever status the platform's
+    # timeout returns: 124, 143 (128+15), or 1 with a SIGTERM message.
+    if [ $config_exit -eq 143 ] || { [ $config_exit -ne 0 ] && echo "$config_err_output" | grep -q "signal SIGTERM"; }; then
+      config_exit=124
+    fi
+    config_fail_reason=""
+    valid_exports=""
+    if [ $config_exit -ne 0 ]; then
+      if [ $config_exit -eq 124 ]; then
+        config_fail_reason="config-to-env timed out after 60s"
+      else
+        config_fail_reason="exit code $config_exit"
+      fi
+    elif [ -z "$(echo "$config_env_output" | tr -d '[:space:]')" ]; then
+      # Empty store is not a failure
+      config_failed=0
+      config_empty=1
+      break
+    else
+      valid_exports=$(echo "$config_env_output" | grep "^export [A-Za-z_][A-Za-z0-9_]*=") || valid_exports=""
+      if [ -n "$valid_exports" ]; then
+        config_failed=0
+        break
+      fi
+      config_fail_reason="config service returned output with no valid export statements"
+    fi
+    if [ $config_exit -ne 0 ] && echo "$config_err_output" | grep -qiE 'expired|unauthori[sz]ed|401|403|forbidden|not found|404'; then
+      break
+    fi
+    if [ $config_attempt -ge $config_max_attempts ]; then
+      break
+    fi
+    echo "[CONFIG] WARNING: Failed to load config (attempt $config_attempt/$config_max_attempts: $config_fail_reason) — retrying in 3s" >&2
+    sleep 3
+  done
+  if [ $config_failed -eq 0 ]; then
+    if [ $config_empty -eq 1 ]; then
+      echo "[CONFIG] Config service '$CONFIG_SVC' has no parameters"
+    else
       eval "$valid_exports"
       var_count=$(echo "$valid_exports" | wc -l | tr -d ' ')
-      echo "[CONFIG] Loaded $var_count environment variable(s)"
+      echo "[CONFIG] Loaded $var_count environment variable(s) — available for build and runtime"
+    fi
+  elif [ $config_exit -ne 0 ]; then
+    if [ $config_exit -eq 124 ]; then
+      echo "[CONFIG] ERROR: Timed out loading config from config service '$CONFIG_SVC'" >&2
+    else
+      echo "[CONFIG] ERROR: Failed to load config (exit $config_exit): $(redact_config_log "$config_err_output")" >&2
+    fi
+    if echo "$config_err_output" | grep -qiE '401|403|unauthori[sz]ed|forbidden|expired'; then
+      echo "[CONFIG] Hint: the access token may have expired. Run refresh-app-config to renew it." >&2
     fi
   else
-    echo "[CONFIG] ERROR: Failed to load config (exit $config_exit): $config_env_output" >&2
+    # Never print the output itself: it holds decrypted parameter values.
+    # Names only (tenant-chosen keys), enough to see which key is invalid.
+    rejected_lines=$(echo "$config_env_output" | grep -c "^export " || true)
+    rejected_names=$(echo "$config_env_output" | sed -n 's/^export \([^= ]*\)=.*/\1/p' | head -n 10 | cut -c1-64 | tr '\n' ' ')
+    echo "[CONFIG] ERROR: Config service '$CONFIG_SVC' returned output with no valid export lines ($rejected_lines export line(s) rejected, names: ${rejected_names:-none}; values not logged)" >&2
+  fi
+  if [ $config_failed -ne 0 ]; then
+    echo "[CONFIG] Not starting the application without its configuration." >&2
+    if [ $config_exit -ne 0 ]; then
+      exit "$config_exit"
+    fi
+    exit 1
   fi
 fi
 
@@ -215,10 +391,27 @@ if [ -f "requirements-dev.txt" ]; then
 fi
 
 # Run any setup scripts if present
+#
+# Bounded with `timeout` so a hung setup.sh cannot block the build forever
+# (previously: no timeout — a hang left the container starting up
+# indefinitely with no terminal signal). This repo has no loading-server /
+# error-page mechanism (unlike php-runner's sibling escape hatch); the
+# existing terminal-failure pattern for build-step failures (e.g. a failed
+# `pip install` above) is simply to let `set -e` propagate a non-zero exit,
+# which terminates the container run. Both a timeout (exit 124) and any
+# other non-zero exit from setup.sh are treated the same way here.
 if [ -f "setup.sh" ]; then
   echo "Running setup.sh..."
   chmod +x setup.sh
-  ./setup.sh
+  setup_exit=0
+  timeout 300s ./setup.sh || setup_exit=$?
+  if [ $setup_exit -eq 124 ]; then
+    echo "Error: setup.sh timed out after 300s" >&2
+    exit 124
+  elif [ $setup_exit -ne 0 ]; then
+    echo "Error: setup.sh failed (exit $setup_exit)" >&2
+    exit $setup_exit
+  fi
 fi
 
 # Function to check if a package is in requirements
